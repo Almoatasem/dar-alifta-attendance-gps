@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#1a73e8">
+  <title>التحقق من موقع الحضور</title>
+  <style>
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      padding: 18px;
+      background: #f5f7fa;
+      font-family: Arial, Tahoma, sans-serif;
+      color: #222;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .box {
+      width: 100%;
+      max-width: 650px;
+      background: #fff;
+      border-radius: 18px;
+      padding: 28px 24px;
+      box-shadow: 0 4px 20px rgba(0,0,0,.08);
+      text-align: center;
+    }
+
+    .pin {
+      font-size: 44px;
+      line-height: 1;
+      margin-bottom: 12px;
+    }
+
+    h1 {
+      margin: 0 0 12px;
+      font-size: 30px;
+    }
+
+    .sub {
+      color: #666;
+      font-size: 15px;
+      line-height: 1.9;
+      margin-bottom: 20px;
+    }
+
+    #status {
+      display: block;
+      margin-top: 18px;
+      padding: 16px;
+      border-radius: 12px;
+      font-size: 15px;
+      line-height: 1.9;
+      white-space: pre-line;
+      background: #eef5fc;
+      color: #174a8b;
+    }
+
+    #actionBtn {
+      display: none;
+      width: 100%;
+      margin-top: 16px;
+      padding: 14px 18px;
+      border: 0;
+      border-radius: 10px;
+      background: #1a73e8;
+      color: #fff;
+      font-size: 17px;
+      font-weight: bold;
+      cursor: pointer;
+    }
+
+    .info {
+      margin-top: 18px;
+      padding: 13px;
+      border-radius: 10px;
+      background: #f1f6fb;
+      color: #555;
+      font-size: 13px;
+      line-height: 1.8;
+    }
+
+    .success {
+      background: #e6f4ea !important;
+      color: #137333 !important;
+    }
+
+    .error {
+      background: #fce8e6 !important;
+      color: #b00020 !important;
+    }
+
+    .working {
+      background: #eef5fc !important;
+      color: #174a8b !important;
+    }
+  </style>
+</head>
+
+<body>
+  <main class="box">
+    <div class="pin">📍</div>
+    <h1>التحقق من موقع الحضور</h1>
+
+    <div class="sub">
+      جارٍ التحقق تلقائيًا من وجودك داخل مركز التدريب.
+      <br>
+      يرجى السماح للموقع الجغرافي بالوصول إلى موقعك عند ظهور الطلب.
+    </div>
+
+    <div id="status" class="working">⏳ جارٍ تجهيز التحقق...</div>
+
+    <button id="actionBtn" type="button">إعادة المحاولة</button>
+
+    <div class="info">
+      بعد نجاح التحقق من موقعك سيتم تحويلك تلقائيًا إلى نموذج تسجيل الحضور الرسمي.
+    </div>
+  </main>
+
+<script>
+  /*
+   * ============================================================
+   * إعدادات البوابة
+   * ============================================================
+   */
+  const BACKEND_URL =
+    "https://script.google.com/macros/s/AKfycbyElhWZFybN6iKuR-C39DI7b7pArS-ZsQjiagGfFfssMMkU9FasmvFd0M6UjAQTmm8hoQ/exec";
+
+  const MAX_GPS_WAIT_MS = 20000;
+
+  const statusDiv = document.getElementById("status");
+  const actionBtn = document.getElementById("actionBtn");
+
+  let currentToken = null;
+  let busy = false;
+  let gpsTimer = null;
+
+  function showStatus(message, type) {
+    statusDiv.textContent = message;
+    statusDiv.className = type || "working";
+  }
+
+  function showRetry() {
+    actionBtn.style.display = "block";
+  }
+
+  function hideRetry() {
+    actionBtn.style.display = "none";
+  }
+
+  /*
+   * JSONP:
+   * نستخدمه لأن صفحة GPS خارج Apps Script،
+   * وApps Script لا يحتاج CORS في هذه الطريقة.
+   */
+  function callBackend(params, success, failure) {
+    const callbackName =
+      "gpsCallback_" + Date.now() + "_" + Math.floor(Math.random() * 100000);
+
+    const script = document.createElement("script");
+
+    window[callbackName] = function(result) {
+      cleanup();
+      success(result);
+    };
+
+    function cleanup() {
+      try { delete window[callbackName]; } catch (e) {}
+      if (script.parentNode) script.parentNode.removeChild(script);
+    }
+
+    script.onerror = function() {
+      cleanup();
+      if (failure) failure(new Error("تعذر الاتصال بخدمة التحقق."));
+    };
+
+    const query = new URLSearchParams();
+    query.set("callback", callbackName);
+
+    Object.keys(params).forEach(function(key) {
+      query.set(key, params[key]);
+    });
+
+    script.src = BACKEND_URL + "?" + query.toString();
+    document.body.appendChild(script);
+  }
+
+  function logLocationDenied(code) {
+    callBackend(
+      {
+        action: "denied",
+        code: String(code || "")
+      },
+      function() {},
+      function() {}
+    );
+  }
+
+  function startVerification() {
+    if (busy) return;
+
+    busy = true;
+    currentToken = null;
+    hideRetry();
+
+    showStatus("⏳ جارٍ تجهيز جلسة التحقق...", "working");
+
+    callBackend(
+      { action: "start" },
+      function(result) {
+        if (!result || !result.success || !result.token) {
+          busy = false;
+          showStatus(
+            (result && result.message) ||
+            "تعذر بدء جلسة التحقق. حاول مرة أخرى.",
+            "error"
+          );
+          showRetry();
+          return;
+        }
+
+        currentToken = result.token;
+        requestLocation();
+      },
+      function() {
+        busy = false;
+        showStatus(
+          "تعذر الاتصال بخدمة التحقق.\nتأكد من اتصال الإنترنت ثم حاول مرة أخرى.",
+          "error"
+        );
+        showRetry();
+      }
+    );
+  }
+
+  function requestLocation() {
+    if (!window.isSecureContext) {
+      busy = false;
+      showStatus(
+        "لا يمكن استخدام الموقع الجغرافي من هذه الصفحة إلا عبر اتصال HTTPS آمن.",
+        "error"
+      );
+      showRetry();
+      return;
+    }
+
+    if (!navigator.geolocation) {
+      busy = false;
+      showStatus(
+        "هذا المتصفح لا يدعم تحديد الموقع الجغرافي.",
+        "error"
+      );
+      showRetry();
+      return;
+    }
+
+    showStatus(
+      "📍 جارٍ تحديد موقعك تلقائيًا...\nيرجى الانتظار لحظات.",
+      "working"
+    );
+
+    clearTimeout(gpsTimer);
+
+    gpsTimer = setTimeout(function() {
+      if (!busy) return;
+
+      busy = false;
+      showStatus(
+        "لم يستجب الهاتف لطلب تحديد الموقع في الوقت المحدد.\n" +
+        "تأكد من تشغيل GPS والسماح للمتصفح باستخدام الموقع، ثم أعد المحاولة.",
+        "error"
+      );
+      showRetry();
+    }, MAX_GPS_WAIT_MS);
+
+    navigator.geolocation.getCurrentPosition(
+      onLocationSuccess,
+      onLocationError,
+      {
+        enableHighAccuracy: true,
+        timeout: 15000,
+        maximumAge: 0
+      }
+    );
+  }
+
+  function onLocationSuccess(position) {
+    clearTimeout(gpsTimer);
+
+    if (!currentToken) {
+      busy = false;
+      showStatus("انتهت جلسة التحقق. أعد المحاولة.", "error");
+      showRetry();
+      return;
+    }
+
+    showStatus(
+      "📍 تم تحديد موقعك.\nجارٍ التحقق من وجودك داخل نطاق مركز التدريب...",
+      "working"
+    );
+
+    callBackend(
+      {
+        action: "check",
+        token: currentToken,
+        lat: position.coords.latitude,
+        lng: position.coords.longitude,
+        accuracy: position.coords.accuracy
+      },
+      function(result) {
+        busy = false;
+
+        if (!result || !result.success) {
+          showStatus(
+            (result && result.message) ||
+            "تعذر اعتماد موقعك.",
+            "error"
+          );
+          showRetry();
+          return;
+        }
+
+        showStatus(
+          "✅ تم التحقق من موقعك بنجاح.\nجارٍ فتح نموذج تسجيل الحضور...",
+          "success"
+        );
+
+        /*
+         * الصفحة خارج iframe، لذلك الانتقال هنا Top-Level طبيعي.
+         */
+        setTimeout(function() {
+          window.location.href = result.formUrl;
+        }, 500);
+      },
+      function() {
+        busy = false;
+        showStatus(
+          "حدث خطأ أثناء التحقق من موقعك.\nحاول مرة أخرى.",
+          "error"
+        );
+        showRetry();
+      }
+    );
+  }
+
+  function onLocationError(error) {
+    clearTimeout(gpsTimer);
+    busy = false;
+
+    let message =
+      "تعذر الحصول على موقعك.";
+
+    if (error && error.code === 1) {
+      message =
+        "يجب عليك السماح للمتصفح بالوصول إلى موقعك لإتمام عملية التسجيل.";
+      logLocationDenied(error.code);
+    } else if (error && error.code === 2) {
+      message =
+        "يجب عليك فتح اللوكيشن (GPS) في الموبايل لإتمام عملية التسجيل.";
+      logLocationDenied(error.code);
+    } else if (error && error.code === 3) {
+      message =
+        "انتهت مهلة تحديد الموقع.\n" +
+        "تأكد من تشغيل GPS ثم حاول مرة أخرى.";
+      logLocationDenied(error.code);
+    } else {
+      logLocationDenied("");
+    }
+
+    showStatus(message, "error");
+    showRetry();
+  }
+
+  actionBtn.addEventListener("click", function() {
+    startVerification();
+  });
+
+  /*
+   * التشغيل التلقائي فور فتح الصفحة.
+   */
+  window.addEventListener("load", function() {
+    startVerification();
+  });
+</script>
+</body>
+</html>
